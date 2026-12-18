@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+	<InformationRegister uuid="6610a645-919f-4b6e-ae68-81bcd196c576">
+		<Properties>
+			<Name>ЗаданияКРасчетуСебестоимости</Name>
+			<InformationRegisterPeriodicity>Nonperiodical</InformationRegisterPeriodicity>
+			<WriteMode>Independent</WriteMode>
+		</Properties>
+	</InformationRegister>
+</MetaDataObject>

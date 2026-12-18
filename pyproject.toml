@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bsl-index"
+version = "0.1.0"
+description = "Incremental 1C:Enterprise (XML + BSL) configuration indexer into SQLite with call-graph gap resolution, CLI, and optional stdio MCP adapter"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+bsl-index = "bsl_index.cli:main"
+bsl-index-mcp = "bsl_index.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["bsl_index*"]
+
+[tool.setuptools.package-data]
+bsl_index = ["default_rules.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

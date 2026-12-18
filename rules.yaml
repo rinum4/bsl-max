@@ -1,0 +1,119 @@
+version: 1
+
+factory_rules:
+  - id: bsp_common_module
+    pattern: "ОбщегоНазначения.ОбщийМодуль"
+    arg_index: 0
+    resolve_mode: common_module_or_mechanism_map
+    confidence_literal: 0.75
+    confidence_map: 0.75
+    confidence_unresolved: 0.35
+    gap_reason: unresolved_receiver
+
+  - id: bsp_server_manager_module
+    pattern: "СерверныйМодульМенеджера"
+    arg_index: 0
+    resolve_mode: manager_module_path
+    supported_prefixes:
+      РегистрыНакопления: AccumulationRegister
+      РегистрыСведений: InformationRegister
+      РегистрыБухгалтерии: AccountingRegister
+      РегистрыРасчета: CalculationRegister
+      Документы: Document
+      Справочники: Catalog
+      Константы: Constant
+      ПланыОбмена: ExchangePlan
+      ПланыВидовХарактеристик: ChartOfCharacteristicTypes
+      ПланыСчетов: ChartOfAccounts
+      ПланыВидовРасчета: ChartOfCalculationTypes
+      БизнесПроцессы: BusinessProcess
+      Задачи: Task
+      Обработки: DataProcessor
+      Отчеты: Report
+    confidence_literal: 0.75
+    confidence_unresolved: 0.35
+    gap_reason: unresolved_receiver
+
+  - id: platform_documents_index
+    pattern: "Документы[<expr>]"
+    collection: "Документы"
+    target_type: "Document"
+    target_module: "ManagerModule"
+    confidence_literal: 0.75
+    confidence_unresolved: 0.35
+    gap_reason: unresolved_receiver
+
+  - id: platform_accum_registers_index
+    pattern: "РегистрыНакопления[<expr>]"
+    collection: "РегистрыНакопления"
+    target_type: "AccumulationRegister"
+    target_module: "ManagerModule"
+    confidence_literal: 0.75
+    confidence_unresolved: 0.35
+    gap_reason: unresolved_receiver
+
+  - id: platform_info_registers_index
+    pattern: "РегистрыСведений[<expr>]"
+    collection: "РегистрыСведений"
+    target_type: "InformationRegister"
+    target_module: "ManagerModule"
+    confidence_literal: 0.75
+    confidence_unresolved: 0.35
+    gap_reason: unresolved_receiver
+
+mechanism_maps:
+  - id: erp_accounting_mechanisms
+    sources:
+      - module: "ПроведениеДокументов"
+        function: "УчетныеМеханизмыКонфигурации"
+      - module_glob: "*Локализация"
+        function_glob: "*УчетныеМеханизмыКонфигурации*"
+    insert_methods:
+      - "Вставить"
+    doc_registration_method: "ЗарегистрироватьУчетныеМеханизмы"
+    doc_add_methods:
+      - "Добавить"
+
+contracts:
+  - id: erp_posting_params
+    virtual_node: "МодульМеханизма.ПараметрыДляПроведенияДокумента"
+    bind_to: "mechanism_module"
+    target_method: "ПараметрыДляПроведенияДокумента"
+    kind: "contract_bind"
+    confidence: 0.75
+
+  - id: erp_posting_reflect
+    virtual_node: "МодульМеханизма.ОтразитьДвижения"
+    bind_to: "mechanism_module"
+    target_method: "ОтразитьДвижения"
+    kind: "contract_bind"
+    confidence: 0.75
+
+  - id: erp_doc_posting_data
+    virtual_node: "МенеджерДокумента.ДанныеДокументаДляПроведения"
+    bind_to: "document_manager"
+    target_method: "ДанныеДокументаДляПроведения"
+    kind: "callback"
+    confidence: 0.75
+
+  - id: erp_doc_register_mechanisms
+    virtual_node: "МенеджерДокумента.ЗарегистрироватьУчетныеМеханизмы"
+    bind_to: "document_manager"
+    target_method: "ЗарегистрироватьУчетныеМеханизмы"
+    kind: "callback"
+    confidence: 0.75
+
+query_to_register:
+  table_prefix: "Таблица"
+  add_query_methods:
+    - "ТекстыЗапроса.Добавить"
+    - "ДобавитьТекстЗапросаФормированияДвижений"
+    - "ДополнитьЗапросОтраженияДокумента"
+    - "ДобавитьТекстЗапроса"
+  reflect_helpers:
+    - module: "ПроведениеДокументов"
+      method: "ОтразитьДвижения"
+      reg_arg_index: 2
+  post_write_hooks:
+    - "ПередЗаписью"
+    - "ПриЗаписи"

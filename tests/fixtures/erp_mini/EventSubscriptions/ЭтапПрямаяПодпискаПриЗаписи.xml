@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+	<EventSubscription uuid="bbbbbbbb-1111-2222-3333-444444444444">
+		<Properties>
+			<Name>ЭтапПрямаяПодпискаПриЗаписи</Name>
+			<Source>
+				<v8:Type>cfg:DocumentObject.ЭтапПроизводства2_2</v8:Type>
+			</Source>
+			<Event>OnWrite</Event>
+			<Handler>CommonModule.КонтрольПроизводства.ПриЗаписиЭтапа</Handler>
+		</Properties>
+	</EventSubscription>
+</MetaDataObject>

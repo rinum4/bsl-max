@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+	<DefinedType uuid="b0ca1b85-e1de-4b7c-8261-7f9e8a6a72eb">
+		<Properties>
+			<Name>ДокументыПроизводства</Name>
+			<Type>
+				<v8:Type>cfg:DocumentObject.ЭтапПроизводства2_2</v8:Type>
+			</Type>
+		</Properties>
+	</DefinedType>
+</MetaDataObject>

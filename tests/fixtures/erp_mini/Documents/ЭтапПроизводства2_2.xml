@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+	<Document uuid="03503ac6-a4b9-4d70-b0ef-949dac7b8de4">
+		<Properties>
+			<Name>ЭтапПроизводства2_2</Name>
+			<Posting>Allow</Posting>
+			<RegisterRecordsWritingOnPost>WriteSelected</RegisterRecordsWritingOnPost>
+			<RegisterRecords>
+				<xr:Item xsi:type="xr:MDObjectRef">AccumulationRegister.СебестоимостьТоваров</xr:Item>
+				<xr:Item xsi:type="xr:MDObjectRef">AccumulationRegister.МатериалыИРаботыВПроизводстве</xr:Item>
+				<xr:Item xsi:type="xr:MDObjectRef">InformationRegister.ЗаданияКРасчетуСебестоимости</xr:Item>
+			</RegisterRecords>
+		</Properties>
+		<ChildObjects>
+			<Attribute uuid="11111111-1111-1111-1111-111111111111">
+				<Properties>
+					<Name>Организация</Name>
+				</Properties>
+			</Attribute>
+			<TabularSection uuid="22222222-2222-2222-2222-222222222222">
+				<Properties>
+					<Name>ВыходныеИзделия</Name>
+				</Properties>
+			</TabularSection>
+		</ChildObjects>
+	</Document>
+</MetaDataObject>

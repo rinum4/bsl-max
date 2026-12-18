@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+	<AccumulationRegister uuid="368cdebe-81a5-4211-9550-76d2d5ffc8d4">
+		<Properties>
+			<Name>СебестоимостьТоваров</Name>
+			<RegisterType>Balance</RegisterType>
+		</Properties>
+	</AccumulationRegister>
+</MetaDataObject>

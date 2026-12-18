@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+	<CommonModule uuid="d4444444-4444-4444-4444-444444444444">
+		<Properties>
+			<Name>КонтрольПроизводства</Name>
+			<Server>true</Server>
+		</Properties>
+	</CommonModule>
+</MetaDataObject>

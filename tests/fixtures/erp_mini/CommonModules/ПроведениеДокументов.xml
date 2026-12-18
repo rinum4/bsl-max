@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+	<CommonModule uuid="d1111111-1111-1111-1111-111111111111">
+		<Properties>
+			<Name>ПроведениеДокументов</Name>
+			<Server>true</Server>
+		</Properties>
+	</CommonModule>
+</MetaDataObject>

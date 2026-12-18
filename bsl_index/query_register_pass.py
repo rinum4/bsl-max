@@ -1,0 +1,315 @@
+"""Pass 4: Query-to-Register Data Flow Pass & RecordSetModule post_write_hook edges."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from bsl_index.models import RulesConfig
+
+
+def _build_register_lookup(conn: sqlite3.Connection) -> tuple[dict[str, tuple[str, str]], set[str]]:
+    """Return ({reg_name_lower: (reg_type, canonical_reg_name)}, {canonical_reg_names_lower})."""
+    reg_lookup: dict[str, tuple[str, str]] = {}
+    for row in conn.execute(
+        """
+        SELECT obj_type, name FROM metadata_objects
+        WHERE obj_type IN ('AccumulationRegister', 'InformationRegister', 'AccountingRegister', 'CalculationRegister')
+        """
+    ):
+        reg_lookup[row["name"].lower()] = (row["obj_type"], row["name"])
+    for row in conn.execute("SELECT DISTINCT reg_type, reg_name FROM register_records"):
+        reg_lookup.setdefault(row["reg_name"].lower(), (row["reg_type"], row["reg_name"]))
+    for row in conn.execute(
+        """
+        SELECT DISTINCT owner_ref, module_name FROM symbols
+        WHERE module_kind IN ('RecordSetModule', 'ManagerModule')
+          AND (owner_ref LIKE 'AccumulationRegister.%' OR owner_ref LIKE 'InformationRegister.%'
+               OR owner_ref LIKE 'AccountingRegister.%' OR owner_ref LIKE 'CalculationRegister.%')
+        """
+    ):
+        reg_type = row["owner_ref"].split(".", 1)[0]
+        reg_lookup.setdefault(row["module_name"].lower(), (reg_type, row["module_name"]))
+    return reg_lookup, set(reg_lookup.keys())
+
+
+def run_query_register_pass(conn: sqlite3.Connection, rules: RulesConfig) -> None:
+    """Link query keys Таблица<Reg> -> Движения[<Reg>].Загрузить / Записывать -> RecordSetModule hooks."""
+    conn.execute("DELETE FROM query_table_flows")
+    conn.execute("DELETE FROM edges WHERE kind IN ('query_to_register', 'post_write_hook')")
+    conn.execute("DELETE FROM gaps WHERE reason = 'missing_query_key'")
+
+    table_prefix = rules.query_to_register.table_prefix
+    table_prefix_low = table_prefix.lower()
+    hooks_lower = {h.lower() for h in rules.query_to_register.post_write_hooks}
+
+    reg_lookup, known_regs_low = _build_register_lookup(conn)
+    sym_by_id: dict[int, tuple[str, str]] = {
+        int(row["id"]): (row["owner_ref"], row["name"])
+        for row in conn.execute("SELECT id, owner_ref, name FROM symbols")
+    }
+
+    flow_rows: list[tuple[Any, ...]] = []
+    edges_batch: list[tuple[Any, ...]] = []
+    gaps_batch: list[tuple[Any, ...]] = []
+
+    produced_regs_by_owner: dict[str, set[str]] = {}
+    produced_regs_global: set[str] = set()
+    loaded_regs_by_doc: list[tuple[str, str, str, int, int, str]] = []
+
+    def resolve_reg(raw_reg: str) -> tuple[str, str]:
+        hit = reg_lookup.get(raw_reg.lower())
+        if hit:
+            return hit
+        return ("AccumulationRegister", raw_reg)
+
+    # ------------------------------------------------------------------
+    # 1. Collect query_key producers, movement_access loaders/writers, reflect_call, movement_table_read
+    # ------------------------------------------------------------------
+    for row in conn.execute(
+        """
+        SELECT file_id, src_symbol_id, owner_ref, call_kind,
+               callee_module, callee_method, target_arg, is_literal, raw_expr, line_no
+        FROM calls
+        WHERE call_kind IN ('query_key', 'movement_access', 'reflect_call', 'movement_table_read')
+        """
+    ):
+        file_id = int(row["file_id"])
+        sid = row["src_symbol_id"]
+        owner_ref: str = row["owner_ref"]
+        call_kind: str = row["call_kind"]
+        callee_mod = row["callee_module"] or ""
+        callee_meth = row["callee_method"] or ""
+        target_arg = (row["target_arg"] or "").strip()
+        is_literal = bool(row["is_literal"])
+        raw_expr = (row["raw_expr"] or "")[:250]
+        line_no = int(row["line_no"])
+        sym_name = sym_by_id[sid][1] if (sid is not None and sid in sym_by_id) else "<module>"
+        src_ref = f"{owner_ref}.{sym_name}" if sym_name != "<module>" else owner_ref
+
+        if call_kind == "query_key":
+            if not is_literal or not target_arg:
+                # Dynamic query key expression -> record gap
+                gaps_batch.append((owner_ref, sym_name, "missing_query_key", file_id, line_no, raw_expr))
+                continue
+
+            if target_arg.lower().startswith(table_prefix_low):
+                reg_raw = target_arg[len(table_prefix) :]
+                table_key = target_arg
+                is_prefixed = True
+            else:
+                reg_raw = target_arg
+                table_key = f"{table_prefix}{reg_raw}"
+                is_prefixed = False
+
+            # Skip temp-table helper names like ДанныеДокументаШапка unless known register or explicit Таблица<Reg>
+            if not reg_raw:
+                continue
+            if not is_prefixed and reg_raw.lower() not in known_regs_low:
+                continue
+            if reg_raw.lower().startswith(("изменений", "данных")):
+                continue
+
+            reg_type, reg_canon = resolve_reg(reg_raw)
+            table_key = f"{table_prefix}{reg_canon}"
+            note = f"Query key '{table_key}' produces movements for {reg_type}.{reg_canon}"
+            flow_rows.append((owner_ref, sid, table_key, reg_canon, "produce_query", file_id, line_no, note))
+            produced_regs_by_owner.setdefault(owner_ref, set()).add(reg_canon.lower())
+            produced_regs_global.add(reg_canon.lower())
+
+            edges_batch.append(
+                (
+                    sid,
+                    src_ref,
+                    f"{reg_type}.{reg_canon}",
+                    "query_to_register",
+                    0.75,
+                    "query_key_produce",
+                    file_id,
+                    line_no,
+                    note,
+                )
+            )
+
+        elif call_kind == "movement_access":
+            meth_low = callee_meth.lower()
+            if not is_literal or not target_arg:
+                # Ignore generic framework helper ПроведениеДокументов.ОтразитьДвижения(ТаблицыДляДвижений, Движения, ИмяРегистра)
+                if owner_ref.lower() == "commonmodule.проведениедокументов" and sym_name.lower() == "отразитьдвижения":
+                    continue
+                edges_batch.append(
+                    (
+                        sid,
+                        src_ref,
+                        "dynamic_family:RegisterMovement",
+                        "query_to_register",
+                        0.35,
+                        "dynamic_movement_index",
+                        file_id,
+                        line_no,
+                        f"Unresolved movement register key: {target_arg}",
+                    )
+                )
+                gaps_batch.append((owner_ref, sym_name, "unresolved_receiver", file_id, line_no, raw_expr))
+                continue
+
+            reg_type, reg_canon = resolve_reg(target_arg)
+            table_key = f"{table_prefix}{reg_canon}"
+            if meth_low == "загрузить":
+                flow_role = "load_movement"
+                conf = 1.0 if f"движения.{reg_canon}".lower() in raw_expr.lower() else 0.75
+                note = f"Движения[{reg_canon}].Загрузить <- {table_key}"
+                loaded_regs_by_doc.append((owner_ref, sym_name, reg_canon, file_id, line_no, raw_expr))
+            elif meth_low in ("записывать", "записать"):
+                flow_role = "set_write"
+                conf = 1.0 if f"движения.{reg_canon}".lower() in raw_expr.lower() else 0.75
+                note = f"Движения[{reg_canon}].{callee_meth}"
+            else:
+                flow_role = "movement_ref"
+                conf = 0.75
+                note = f"Движения[{reg_canon}]"
+
+            flow_rows.append((owner_ref, sid, table_key, reg_canon, flow_role, file_id, line_no, note))
+            if flow_role in ("load_movement", "set_write"):
+                edges_batch.append(
+                    (
+                        sid,
+                        src_ref,
+                        f"{reg_type}.{reg_canon}",
+                        "query_to_register",
+                        conf,
+                        f"movement_{flow_role}",
+                        file_id,
+                        line_no,
+                        note,
+                    )
+                )
+
+        elif call_kind == "reflect_call":
+            if is_literal and target_arg:
+                reg_type, reg_canon = resolve_reg(target_arg)
+                table_key = f"{table_prefix}{reg_canon}"
+                note = f"{callee_mod}.{callee_meth}(..., \"{reg_canon}\") binds {table_key} -> Движения[{reg_canon}]"
+                flow_rows.append((owner_ref, sid, table_key, reg_canon, "reflect_call", file_id, line_no, note))
+                edges_batch.append(
+                    (
+                        sid,
+                        src_ref,
+                        f"{reg_type}.{reg_canon}",
+                        "query_to_register",
+                        0.75,
+                        "reflect_helper",
+                        file_id,
+                        line_no,
+                        note,
+                    )
+                )
+            else:
+                gaps_batch.append((owner_ref, sym_name, "unresolved_receiver", file_id, line_no, raw_expr))
+
+        elif call_kind == "movement_table_read":
+            if is_literal and target_arg.lower().startswith(table_prefix_low):
+                reg_raw = target_arg[len(table_prefix) :]
+                if not reg_raw:
+                    continue
+                reg_type, reg_canon = resolve_reg(reg_raw)
+                table_key = f"{table_prefix}{reg_canon}"
+                note = f"Reads ТаблицыДляДвижений[\"{table_key}\"] for {reg_type}.{reg_canon}"
+                flow_rows.append((owner_ref, sid, table_key, reg_canon, "load_movement", file_id, line_no, note))
+                loaded_regs_by_doc.append((owner_ref, sym_name, reg_canon, file_id, line_no, raw_expr))
+                edges_batch.append(
+                    (
+                        sid,
+                        src_ref,
+                        f"{reg_type}.{reg_canon}",
+                        "query_to_register",
+                        0.75,
+                        "movement_table_read",
+                        file_id,
+                        line_no,
+                        note,
+                    )
+                )
+
+    # Check if any explicit load_movement references a Таблица<Reg> that has no query producer anywhere
+    seen_missing_q: set[tuple[str, str]] = set()
+    for owner_ref, sym_name, reg_canon, file_id, line_no, raw_expr in loaded_regs_by_doc:
+        if reg_canon.lower() not in produced_regs_global:
+            if (owner_ref, reg_canon.lower()) not in seen_missing_q:
+                seen_missing_q.add((owner_ref, reg_canon.lower()))
+                gaps_batch.append(
+                    (
+                        owner_ref,
+                        sym_name,
+                        "missing_query_key",
+                        file_id,
+                        line_no,
+                        f"Expected query key '{table_prefix}{reg_canon}' not found for: {raw_expr[:160]}",
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # 2. Link registers -> RecordSetModule.ПередЗаписью / ПриЗаписи (post_write_hook)
+    # ------------------------------------------------------------------
+    for row in conn.execute(
+        """
+        SELECT owner_ref, module_name, name, file_id, line_start
+        FROM symbols
+        WHERE module_kind = 'RecordSetModule'
+        """
+    ):
+        hook_name = row["name"]
+        if hook_name.lower() not in hooks_lower:
+            continue
+        owner_ref = row["owner_ref"]  # e.g. AccumulationRegister.МатериалыИРаботыВПроизводстве.RecordSetModule
+        parts = owner_ref.split(".")
+        if len(parts) < 3:
+            continue
+        reg_ref = f"{parts[0]}.{parts[1]}"
+        dst_ref = f"{owner_ref}.{hook_name}"
+        edges_batch.append(
+            (
+                None,
+                reg_ref,
+                dst_ref,
+                "post_write_hook",
+                1.0,
+                "recordset_post_write_hook",
+                int(row["file_id"]),
+                int(row["line_start"]),
+                f"Write to {reg_ref} triggers RecordSetModule.{hook_name}",
+            )
+        )
+
+    if flow_rows:
+        conn.executemany(
+            """
+            INSERT INTO query_table_flows(
+                owner_ref, symbol_id, table_key, reg_name, flow_role, file_id, line_no, evidence_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            flow_rows,
+        )
+
+    if edges_batch:
+        conn.executemany(
+            """
+            INSERT INTO edges(
+                src_symbol_id, src_ref, dst_ref, kind, confidence,
+                rule_id, file_id, line_no, evidence_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            edges_batch,
+        )
+
+    if gaps_batch:
+        conn.executemany(
+            """
+            INSERT INTO gaps(
+                owner_ref, symbol_name, reason, file_id, line_no, raw_expr
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            gaps_batch,
+        )
+
+    conn.commit()
