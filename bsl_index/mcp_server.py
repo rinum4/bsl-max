@@ -46,34 +46,44 @@ def create_mcp_server(db_path: str | Path):
     mcp = ServerCls("bsl-index")
 
     @mcp.tool()
-    def bsl_trace_posting(doc: str, reg: Optional[str] = None, fmt: str = "md") -> str:
+    def bsl_trace_posting(doc: str, reg: Optional[str] = None, fmt: str = "md", verbose: bool = False) -> str:
         """Trace end-to-end 1C document posting flow: ObjectModule -> mechanisms -> query keys -> register hooks + gaps."""
         conn = connect_db(db_p, readonly=True)
         try:
             data = trace_posting(conn, doc_name=doc, reg_name=reg)
         finally:
             conn.close()
-        return format_json(data) if fmt == "json" else format_trace_posting_md(data)
+        return format_json(data) if fmt == "json" else format_trace_posting_md(data, verbose=verbose)
 
     @mcp.tool()
-    def bsl_lifecycle(doc: str, group_subs_by: Optional[str] = "source_kind", fmt: str = "md") -> str:
+    def bsl_lifecycle(
+        doc: str,
+        group_subs_by: Optional[str] = "source_kind",
+        fmt: str = "md",
+        verbose: bool = False,
+    ) -> str:
         """Inspect 1C document lifecycle handlers, DefinedTypes, EventSubscriptions, and static gaps."""
         conn = connect_db(db_p, readonly=True)
         try:
             data = doc_lifecycle(conn, doc_name=doc, group_subs_by=group_subs_by)
         finally:
             conn.close()
-        return format_json(data) if fmt == "json" else format_lifecycle_md(data)
+        return format_json(data) if fmt == "json" else format_lifecycle_md(data, verbose=verbose)
 
     @mcp.tool()
-    def bsl_gaps(doc: Optional[str] = None, max_conf: float = 0.8, fmt: str = "md") -> str:
+    def bsl_gaps(
+        doc: Optional[str] = None,
+        max_conf: float = 0.8,
+        fmt: str = "md",
+        verbose: bool = False,
+    ) -> str:
         """List unresolved dynamic dispatch gaps and low-confidence edges for a document or globally."""
         conn = connect_db(db_p, readonly=True)
         try:
             data = query_gaps(conn, doc_name=doc, max_conf=max_conf)
         finally:
             conn.close()
-        return format_json(data) if fmt == "json" else format_gaps_md(data)
+        return format_json(data) if fmt == "json" else format_gaps_md(data, verbose=verbose)
 
     @mcp.tool()
     def bsl_search_symbols(query: str, limit: int = 30) -> str:

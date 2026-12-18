@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Optional
 
 from bsl_index.models import ParsedBslFile, ParsedCall, ParsedSymbol, RulesConfig
-from bsl_index.utils import infer_bsl_owner, resolve_ru_module_target
+from bsl_index.utils import (
+    DIR_TO_META_TYPE,
+    RU_COLLECTION_TO_META_TYPE,
+    infer_bsl_owner,
+    resolve_ru_module_target,
+)
 
 # Identifiers in 1C BSL (Cyrillic + Latin + digits + underscore)
 _ID = r"[А-Яа-яЁёA-Za-z_][А-Яа-яЁёA-Za-z0-9_]*"
@@ -455,6 +460,7 @@ def parse_bsl_text(
     text: str,
     rel_path: str,
     rules: Optional[RulesConfig] = None,
+    known_common_modules: Optional[frozenset[str]] = None,
 ) -> ParsedBslFile:
     """Parse BSL source text into skeleton symbols and structured call/access records."""
     owner_ref, module_name, module_kind = infer_bsl_owner(rel_path)
@@ -597,6 +603,7 @@ def parse_bsl_text(
     }
     table_prefix = "Таблица"
 
+    contract_virtuals_lower: set[str] = set()
     if rules is not None:
         for fr in rules.factory_rules:
             if fr.collection:
@@ -609,6 +616,7 @@ def parse_bsl_text(
             (rh.module.lower(), rh.method.lower()): rh.reg_arg_index
             for rh in rules.query_to_register.reflect_helpers
         }
+        contract_virtuals_lower = {c.virtual_node.lower() for c in rules.contracts}
     else:
         factory_patterns_lower = [
             ("общегоназначения.общиймодуль", "bsp_common_module"),
@@ -619,6 +627,14 @@ def parse_bsl_text(
             "регистрынакопления": "platform_accum_registers_index",
             "регистрысведений": "platform_info_registers_index",
         }
+        contract_virtuals_lower = {
+            "модульмеханизма.параметрыдляпроведениядокумента",
+            "модульмеханизма.отразитьдвижения",
+            "менеджердокумента.данныедокументадляпроведения",
+            "менеджердокумента.зарегистрироватьучетныемеханизмы",
+        }
+
+    en_meta_types_lower = {v.lower() for v in DIR_TO_META_TYPE.values()}
 
     # Second pass: analyze logical statements with intra-procedural local variable tracking
     last_sym_idx = -999
@@ -769,7 +785,7 @@ def parse_bsl_text(
                     callee_method=prop_or_method,
                     target_arg=key_arg,
                     is_literal=is_lit,
-                    raw_expr="",
+                    raw_expr=None,
                     line_no=line_no,
                 )
             )
@@ -796,7 +812,7 @@ def parse_bsl_text(
                             callee_method=role,
                             target_arg=reg_name,
                             is_literal=True,
-                            raw_expr="",
+                            raw_expr=None,
                             line_no=line_no,
                         )
                     )
@@ -863,7 +879,7 @@ def parse_bsl_text(
                             callee_method="Вставить",
                             target_arg=v,
                             is_literal=True,
-                            raw_expr="",
+                            raw_expr=None,
                             line_no=line_no,
                         )
                     )
@@ -885,7 +901,7 @@ def parse_bsl_text(
                             callee_method=method_name,
                             target_arg=k,
                             is_literal=True,
-                            raw_expr="",
+                            raw_expr=None,
                             line_no=line_no,
                         )
                     )
@@ -964,7 +980,7 @@ def parse_bsl_text(
                         callee_method=method_name,
                         target_arg=ev_reg,
                         is_literal=ev_reg is not None,
-                        raw_expr="",
+                        raw_expr=None,
                         line_no=line_no,
                     )
                 )
@@ -987,9 +1003,21 @@ def parse_bsl_text(
                 )
                 continue
 
-            # 6g. General direct call (skip noisy local helpers unless receiver looks like a contract/module)
+            # 6g. General direct call: filter out unresolved local-variable calls when CommonModule set is known
             if receiver_low in _NOISY_RECEIVERS:
                 continue
+
+            if known_common_modules is not None:
+                if full_low not in contract_virtuals_lower:
+                    if "." in receiver_low:
+                        prefix_low = receiver_low.split(".", 1)[0]
+                        if (
+                            prefix_low not in RU_COLLECTION_TO_META_TYPE
+                            and prefix_low not in en_meta_types_lower
+                        ):
+                            continue
+                    elif receiver_low not in known_common_modules:
+                        continue
 
             result.calls.append(
                 ParsedCall(
@@ -999,7 +1027,7 @@ def parse_bsl_text(
                     callee_method=method_name,
                     target_arg=None,
                     is_literal=False,
-                    raw_expr="",
+                    raw_expr=None,
                     line_no=line_no,
                 )
             )
@@ -1083,17 +1111,17 @@ def parse_bsl_text(
                     )
                 # Continue to also link as local_call if defined in same file!
 
-            # Link intra-module calls to symbols in the same file
+            # Link intra-module calls to symbols in the same file (callee_module=None; derived from file_id)
             if fn_low in sym_name_map and fn_low != sym_name_low:
                 result.calls.append(
                     ParsedCall(
                         symbol_index=sym_idx,
                         call_kind="local_call",
-                        callee_module=owner_ref,
+                        callee_module=None,
                         callee_method=sym_name_map[fn_low],
                         target_arg=None,
                         is_literal=True,
-                        raw_expr="",
+                        raw_expr=None,
                         line_no=line_no,
                     )
                 )

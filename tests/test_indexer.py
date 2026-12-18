@@ -111,8 +111,9 @@ def test_case2_subscription_via_defined_type(indexed_db: Path):
         assert subs["defined_type"][0]["via_defined_type"] == "ДокументыПроизводства"
         assert len(subs["direct"]) == 1
         assert subs["direct"][0]["name"] == "ЭтапПрямаяПодпискаПриЗаписи"
-        assert len(subs["base_type"]) == 1
-        assert subs["base_type"][0]["name"] == "ОбщаяПодпискаВсехДокументов"
+        assert len(subs["base_object"]) == 1
+        assert subs["base_object"][0]["name"] == "ОбщаяПодпискаВсехДокументов"
+        assert subs["base_object"][0]["source_kind"] == "base_object"
     finally:
         conn.close()
 
@@ -206,20 +207,28 @@ def test_incremental_update_skips_unchanged_and_tracks_edits(tmp_path: Path):
     assert s2.xml_skipped == s1.xml_scanned
     assert s2.bsl_skipped == s1.bsl_scanned
 
-    # Modify a single BSL file -> exactly 1 BSL updated
-    target_bsl = src_copy / "CommonModules" / "КонтрольПроизводства" / "Ext" / "Module.bsl"
-    target_bsl.write_text(
-        target_bsl.read_text(encoding="utf-8") + "\nПроцедура НоваяПроцедура() Экспорт\nКонецПроцедуры\n",
+    # Modify a single normal BSL file (Register ManagerModule) -> incremental dispatch (no full recompute)
+    target_reg_bsl = (
+        src_copy / "AccumulationRegisters" / "МатериалыИРаботыВПроизводстве" / "Ext" / "ManagerModule.bsl"
+    )
+    target_reg_bsl.write_text(
+        target_reg_bsl.read_text(encoding="utf-8") + "\nПроцедура НоваяПроцедураРегистра() Экспорт\nКонецПроцедуры\n",
         encoding="utf-8",
     )
     s3 = run_index(src_copy, db_path, workers=1)
     assert s3.xml_updated == 0
     assert s3.bsl_updated == 1
+    assert s3.edges_total == s1.edges_total
+    assert s3.gaps_total == s1.gaps_total
 
     conn = connect_db(db_path, readonly=True)
     try:
-        hit = conn.execute("SELECT name FROM symbols WHERE name = 'НоваяПроцедура'").fetchone()
+        hit = conn.execute("SELECT name FROM symbols WHERE name = 'НоваяПроцедураРегистра'").fetchone()
         assert hit is not None
+        # Verify incremental query_register & dispatch preserved all posting links
+        trace = trace_posting(conn, doc_name="ЭтапПроизводства2_2", reg_name="МатериалыИРаботыВПроизводстве")
+        assert any(c["stage"] == "movement_load" for c in trace["chain"])
+        assert any(c["stage"] == "post_write_hook" for c in trace["chain"])
     finally:
         conn.close()
 
@@ -233,6 +242,34 @@ def test_cli_commands_and_compact_output(indexed_db: Path, capsys: pytest.Captur
     assert "ПартионныйУчетСервер" in out_md
     assert "## Gaps" in out_md
     assert len(out_md) < 15000  # compact output
+
+    # --verbose / --full mode works cleanly
+    rc = cli_main(
+        ["trace-posting", "--db", str(indexed_db), "--doc", "ЭтапПроизводства2_2", "--format", "md", "--verbose"]
+    )
+    assert rc == 0
+    out_verbose = capsys.readouterr().out
+    assert "# Trace Posting: `Document.ЭтапПроизводства2_2`" in out_verbose
+
+    # Negative control: nonexistent register -> 0 registers, 0 mechanisms, WARNING
+    rc = cli_main(
+        [
+            "trace-posting",
+            "--db",
+            str(indexed_db),
+            "--doc",
+            "ЭтапПроизводства2_2",
+            "--reg",
+            "МатериалыИРаботыКРаспределению",
+            "--format",
+            "json",
+        ]
+    )
+    assert rc == 0
+    neg = json.loads(capsys.readouterr().out)
+    assert len(neg["metadata"]["register_records"]) == 0
+    assert neg["mechanisms_count"] == 0
+    assert any("МатериалыИРаботыКРаспределению" in w for w in neg["warnings"])
 
     rc = cli_main(
         [
@@ -250,6 +287,7 @@ def test_cli_commands_and_compact_output(indexed_db: Path, capsys: pytest.Captur
     assert rc == 0
     lc_json = json.loads(capsys.readouterr().out)
     assert lc_json["subscriptions"]["defined_type"][0]["source_kind"] == "defined_type"
+    assert lc_json["subscriptions"]["base_object"][0]["source_kind"] == "base_object"
 
     rc = cli_main(["gaps", "--db", str(indexed_db), "--doc", "ЭтапПроизводства2_2", "--max-conf", "0.5", "--format", "json"])
     assert rc == 0

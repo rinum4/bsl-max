@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from bsl_index.bsl_pass import run_bsl_pass
-from bsl_index.dispatch_pass import run_dispatch_pass
+from bsl_index.dispatch_pass import run_dispatch_pass, run_dispatch_pass_incremental
 from bsl_index.metadata_pass import run_metadata_pass
 from bsl_index.models import IndexStats, RulesConfig
 from bsl_index.query_register_pass import run_query_register_pass
@@ -28,6 +28,7 @@ def run_index(
     db_path: str | Path,
     rules_path: Optional[str | Path] = None,
     workers: int = 1,
+    vacuum: bool = False,
 ) -> IndexStats:
     """Run incremental 4-pass 1C configuration indexing into SQLite."""
     t0 = time.perf_counter()
@@ -40,7 +41,7 @@ def run_index(
 
     conn = connect_db(db_path, readonly=False)
     try:
-        init_schema(conn)
+        schema_reset = init_schema(conn)
         stats = IndexStats()
 
         prev_rules_row = conn.execute("SELECT value FROM meta_info WHERE key = 'rules_hash'").fetchone()
@@ -50,12 +51,29 @@ def run_index(
         xml_changed = run_metadata_pass(conn, src_root, stats)
 
         # Pass 2: BSL Skeleton & Call Pass (incremental + parallel)
-        bsl_changed = run_bsl_pass(conn, src_root, rules, stats, workers=workers)
+        bsl_res = run_bsl_pass(conn, src_root, rules, stats, workers=workers)
 
-        # Passes 3 & 4: Recompute derived dispatch & query-to-register graph if anything changed
-        if xml_changed or bsl_changed or rules_changed:
+        # Passes 3 & 4: Full recompute ONLY when XML, rules, schema, or mechanism-map modules changed;
+        # otherwise fast per-file incremental recomputation!
+        needs_full = schema_reset or xml_changed or rules_changed or bsl_res.needs_full_dispatch
+        any_derived_change = False
+
+        if needs_full:
             run_dispatch_pass(conn, rules)
-            run_query_register_pass(conn, rules)
+            run_query_register_pass(conn, rules, target_file_ids=None)
+            any_derived_change = True
+        elif bsl_res.changed_file_ids or bsl_res.deleted_file_ids:
+            run_dispatch_pass_incremental(
+                conn,
+                rules,
+                changed_file_ids=bsl_res.changed_file_ids,
+                affected_owner_refs=bsl_res.affected_owner_refs,
+            )
+            if bsl_res.changed_file_ids:
+                run_query_register_pass(conn, rules, target_file_ids=bsl_res.changed_file_ids)
+            any_derived_change = True
+
+        if any_derived_change:
             conn.execute(
                 "INSERT OR REPLACE INTO meta_info(key, value) VALUES('rules_hash', ?)",
                 (rules_hash,),
@@ -69,6 +87,10 @@ def run_index(
                 (utc_now_iso(),),
             )
             conn.commit()
+
+        if vacuum:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.execute("VACUUM;")
 
         stats.symbols_total = int(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
         stats.calls_total = int(conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0])

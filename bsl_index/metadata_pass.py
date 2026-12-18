@@ -319,7 +319,7 @@ def parse_event_subscription_xml(xml_path: Path) -> dict[str, Any]:
                     elif "." in raw:
                         sources.append(("direct", raw))
                     else:
-                        sources.append(("base_type", raw))
+                        sources.append(("base_object", raw))
                 elif depth == 3 and tag == "Properties":
                     in_props = False
             if depth >= 4:

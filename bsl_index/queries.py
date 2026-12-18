@@ -66,9 +66,10 @@ def trace_posting(
     # Entry symbol: ОбработкаПроведения
     posting_sym = conn.execute(
         """
-        SELECT id, name, file_id, line_start, line_end
-        FROM symbols
-        WHERE lower(owner_ref) = lower(?) AND lower(name) = lower('ОбработкаПроведения')
+        SELECT s.id, s.name, s.file_id, s.line_start, s.line_end
+        FROM symbols s
+        JOIN files f ON f.id = s.file_id
+        WHERE lower(f.owner_ref) = lower(?) AND lower(s.name) = lower('ОбработкаПроведения')
         """,
         (obj_owner,),
     ).fetchone()
@@ -87,15 +88,15 @@ def trace_posting(
             }
         )
 
-    # Direct & factory calls from ОбработкаПроведения (and doc ObjectModule / ManagerModule)
+    # Direct & factory calls + manager callbacks from ОбработкаПроведения
     if posting_sym:
         out_edges = conn.execute(
             """
-            SELECT src_ref, dst_ref, kind, confidence, rule_id, file_id, line_no, evidence_note
-            FROM edges
-            WHERE src_symbol_id = ?
-              AND kind IN ('direct_call', 'factory_dispatch', 'callback')
-            ORDER BY line_no, id
+            SELECT e.src_ref, e.dst_ref, e.kind, e.confidence, e.rule_id, e.file_id, e.line_no, e.evidence_note
+            FROM edges e
+            WHERE e.src_symbol_id = ?
+              AND e.kind IN ('direct_call', 'factory_dispatch', 'callback')
+            ORDER BY e.line_no, e.id
             """,
             (int(posting_sym["id"]),),
         ).fetchall()
@@ -119,34 +120,48 @@ def trace_posting(
             )
 
     # Also capture factory_dispatch edges anywhere inside ObjectModule / ManagerModule of this doc
-    doc_factory_edges = conn.execute(
-        """
-        SELECT src_ref, dst_ref, kind, confidence, rule_id, file_id, line_no, evidence_note
-        FROM edges
-        WHERE (lower(src_ref) LIKE lower(?) OR lower(src_ref) LIKE lower(?))
-          AND kind = 'factory_dispatch'
-        ORDER BY line_no, id
-        """,
-        (f"{obj_owner.lower()}%", f"{mgr_owner.lower()}%"),
-    ).fetchall()
-    seen_f = {(c["src"], c["dst"], c["location"]) for c in chain}
-    for e in doc_factory_edges:
-        loc = _file_loc(file_map.get(e["file_id"]), e["line_no"])
-        if (e["src_ref"], e["dst_ref"], loc) in seen_f:
-            continue
-        seen_f.add((e["src_ref"], e["dst_ref"], loc))
-        chain.append(
-            {
-                "stage": "factory_dispatch",
-                "src": e["src_ref"] or obj_owner,
-                "dst": e["dst_ref"],
-                "kind": e["kind"],
-                "confidence": float(e["confidence"]),
-                "rule_id": e["rule_id"],
-                "location": loc,
-                "note": e["evidence_note"] or "",
-            }
-        )
+    doc_mod_file_ids = [
+        int(r["id"])
+        for r in conn.execute(
+            "SELECT id FROM files WHERE lower(owner_ref) IN (lower(?), lower(?))",
+            (obj_owner, mgr_owner),
+        ).fetchall()
+    ]
+    if doc_mod_file_ids:
+        ph = ",".join("?" for _ in doc_mod_file_ids)
+        doc_factory_edges = conn.execute(
+            f"""
+            SELECT COALESCE(e.src_ref, sf.owner_ref || '.' || s.name, ef.owner_ref) AS resolved_src,
+                   e.dst_ref, e.kind, e.confidence, e.rule_id, e.file_id, e.line_no, e.evidence_note
+            FROM edges e
+            LEFT JOIN symbols s ON s.id = e.src_symbol_id
+            LEFT JOIN files sf ON sf.id = s.file_id
+            LEFT JOIN files ef ON ef.id = e.file_id
+            WHERE e.file_id IN ({ph})
+              AND e.kind = 'factory_dispatch'
+            ORDER BY e.line_no, e.id
+            """,
+            tuple(doc_mod_file_ids),
+        ).fetchall()
+        seen_f = {(c["src"], c["dst"], c["location"]) for c in chain}
+        for e in doc_factory_edges:
+            loc = _file_loc(file_map.get(e["file_id"]), e["line_no"])
+            src_name = e["resolved_src"] or obj_owner
+            if (src_name, e["dst_ref"], loc) in seen_f:
+                continue
+            seen_f.add((src_name, e["dst_ref"], loc))
+            chain.append(
+                {
+                    "stage": "factory_dispatch",
+                    "src": src_name,
+                    "dst": e["dst_ref"],
+                    "kind": e["kind"],
+                    "confidence": float(e["confidence"]),
+                    "rule_id": e["rule_id"],
+                    "location": loc,
+                    "note": e["evidence_note"] or "",
+                }
+            )
 
     # Bound mechanisms
     mechs = _doc_mechanism_modules(conn, canon_doc)
@@ -224,7 +239,7 @@ def trace_posting(
                 }
             )
 
-    # Query-to-register flows (producers in doc modules + loaders/reflect in doc & mechanism modules)
+    # Query-to-register flows
     target_regs_low: set[str] = set()
     if reg_low:
         target_regs_low.add(reg_low)
@@ -232,7 +247,6 @@ def trace_posting(
         for r in reg_rows:
             target_regs_low.add(r["reg_name"].lower())
 
-    # Producers in Document.<Doc>.*
     q_prod_rows = conn.execute(
         """
         SELECT q.owner_ref, s.name AS sym_name, q.table_key, q.reg_name, q.flow_role, q.file_id, q.line_no, q.evidence_note
@@ -263,7 +277,6 @@ def trace_posting(
             }
         )
 
-    # Movement loaders / reflect / set_write in doc modules OR relevant mechanism modules
     loader_owners = {obj_owner.lower(), mgr_owner.lower()} | {m.lower() for m in relevant_mech_modules}
     if loader_owners:
         placeholders = ",".join("?" for _ in loader_owners)
@@ -276,13 +289,12 @@ def trace_posting(
               AND q.flow_role IN ('load_movement', 'set_write', 'reflect_call')
             ORDER BY q.reg_name, q.line_no
             """,
-            tuple(loader_owners),
+            tuple(sorted(loader_owners)),
         ).fetchall()
         for q in q_load_rows:
             if reg_low and q["reg_name"].lower() != reg_low:
                 continue
             if not reg_low and target_regs_low and q["reg_name"].lower() not in target_regs_low:
-                # Only include mechanism loads for registers actually declared/produced by this doc
                 if q["owner_ref"].lower() not in (obj_owner.lower(), mgr_owner.lower()):
                     continue
             target_regs_low.add(q["reg_name"].lower())
@@ -300,7 +312,6 @@ def trace_posting(
                 }
             )
 
-    # Post-write hooks on target registers (RecordSetModule.ПередЗаписью / ПриЗаписи)
     if target_regs_low:
         hook_rows = conn.execute(
             """
@@ -328,11 +339,9 @@ def trace_posting(
                 }
             )
 
-    # Relevant gaps (always surfaced!)
     gap_result = query_gaps(conn, doc_name=canon_doc, max_conf=0.5)
     gaps_list = gap_result["gaps"]
 
-    # If a specific register was requested and no query/movement flow was found, add explicit visibility warning
     warnings: list[str] = []
     if reg_name:
         has_q_or_m = any(c["stage"] in ("query_produce", "movement_load", "mechanism_bind") for c in chain)
@@ -393,10 +402,11 @@ def doc_lifecycle(
 
     handler_rows = conn.execute(
         """
-        SELECT id, name, file_id, line_start, line_end, is_export
-        FROM symbols
-        WHERE lower(owner_ref) = lower(?)
-        ORDER BY line_start
+        SELECT s.id, s.name, s.file_id, s.line_start, s.line_end, s.is_export
+        FROM symbols s
+        JOIN files f ON f.id = s.file_id
+        WHERE lower(f.owner_ref) = lower(?)
+        ORDER BY s.line_start
         """,
         (obj_owner,),
     ).fetchall()
@@ -410,7 +420,7 @@ def doc_lifecycle(
             SELECT dst_ref, kind, confidence, file_id, line_no
             FROM edges
             WHERE src_symbol_id = ?
-            ORDER BY line_no
+            ORDER BY line_no, id
             LIMIT 20
             """,
             (int(h["id"]),),
@@ -432,20 +442,18 @@ def doc_lifecycle(
             }
         )
 
-    # Defined types containing this document
     dt_rows = conn.execute(
         """
         SELECT DISTINCT defined_type, member_type
         FROM defined_type_members
         WHERE lower(member_name) = lower(?)
           AND member_type IN ('DocumentObject', 'DocumentRef')
-        ORDER BY defined_type
+        ORDER BY defined_type, member_type
         """,
         (canon_doc,),
     ).fetchall()
     defined_types = [f"{r['defined_type']} ({r['member_type']})" for r in dt_rows]
 
-    # Event subscriptions applying to this document
     doc_obj_type = f"DocumentObject.{canon_doc}"
     sub_rows = conn.execute(
         """
@@ -453,7 +461,7 @@ def doc_lifecycle(
                handler_module, handler_method, xml_path, line_no
         FROM subscriptions
         WHERE lower(source_type) = lower(?)
-           OR (source_kind = 'base_type' AND lower(source_type) IN ('documentobject', 'documentref'))
+           OR (source_kind = 'base_object' AND lower(source_type) IN ('documentobject', 'documentref'))
         ORDER BY event_name, source_kind, name
         """,
         (doc_obj_type,),
@@ -476,7 +484,7 @@ def doc_lifecycle(
 
     grouped_subs: Optional[dict[str, list[dict[str, Any]]]] = None
     if group_subs_by == "source_kind":
-        grouped_subs = {"direct": [], "defined_type": [], "base_type": []}
+        grouped_subs = {"direct": [], "defined_type": [], "base_object": []}
         for item in subs_list:
             grouped_subs.setdefault(item["source_kind"], []).append(item)
     elif group_subs_by == "event":
@@ -527,38 +535,34 @@ def query_gaps(
         ).fetchone()
         canon_doc = doc_row["name"] if doc_row else doc_name
 
-        # Owners belonging directly to this document
         doc_prefix = f"document.{canon_doc.lower()}."
-        # Also include subscriptions that apply to this document
         sub_names = [
             f"EventSubscription.{r['name']}"
             for r in conn.execute(
                 """
                 SELECT DISTINCT name FROM subscriptions
                 WHERE lower(source_type) = lower(?)
-                   OR (source_kind = 'base_type' AND lower(source_type) = 'documentobject')
+                   OR (source_kind = 'base_object' AND lower(source_type) = 'documentobject')
                 """,
                 (f"DocumentObject.{canon_doc}",),
             ).fetchall()
         ]
-        # Include mechanism modules bound to this document
         mech_mods = [
             m["module_ref"] for m in _doc_mechanism_modules(conn, canon_doc) if m.get("module_ref")
         ]
 
-        # Direct document gaps first, then related subscription/mechanism gaps
         gap_rows = conn.execute(
             """
             SELECT owner_ref, symbol_name, reason, file_id, line_no, raw_expr
             FROM gaps
             WHERE lower(owner_ref) LIKE ?
-            ORDER BY owner_ref, line_no
+            ORDER BY owner_ref, line_no, id
             LIMIT ?
             """,
             (doc_prefix + "%", limit),
         ).fetchall()
 
-        extra_owners = [o.lower() for o in (sub_names + mech_mods)]
+        extra_owners = sorted({o.lower() for o in (sub_names + mech_mods)})
         extra_gap_rows: list[sqlite3.Row] = []
         if extra_owners and len(gap_rows) < limit:
             ph = ",".join("?" for _ in extra_owners)
@@ -567,7 +571,7 @@ def query_gaps(
                 SELECT owner_ref, symbol_name, reason, file_id, line_no, raw_expr
                 FROM gaps
                 WHERE lower(owner_ref) IN ({ph})
-                ORDER BY owner_ref, line_no
+                ORDER BY owner_ref, line_no, id
                 LIMIT ?
                 """,
                 (*extra_owners, limit - len(gap_rows)),
@@ -575,34 +579,54 @@ def query_gaps(
 
         all_gap_rows = list(gap_rows) + list(extra_gap_rows)
 
-        edge_rows = conn.execute(
-            """
-            SELECT src_ref, dst_ref, kind, confidence, rule_id, file_id, line_no, evidence_note
-            FROM edges
-            WHERE lower(src_ref) LIKE ?
-              AND confidence <= ?
-            ORDER BY confidence ASC, line_no ASC
-            LIMIT ?
-            """,
-            (doc_prefix + "%", max_conf, limit),
-        ).fetchall()
+        # Find all file_ids belonging to Document.<canon_doc>.*
+        doc_file_ids = [
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM files WHERE lower(owner_ref) LIKE ?",
+                (doc_prefix + "%",),
+            ).fetchall()
+        ]
+        if doc_file_ids:
+            df_ph = ",".join("?" for _ in doc_file_ids)
+            edge_rows = conn.execute(
+                f"""
+                SELECT COALESCE(e.src_ref, sf.owner_ref || '.' || s.name, ef.owner_ref) AS resolved_src,
+                       e.dst_ref, e.kind, e.confidence, e.rule_id, e.file_id, e.line_no, e.evidence_note
+                FROM edges e
+                LEFT JOIN symbols s ON s.id = e.src_symbol_id
+                LEFT JOIN files sf ON sf.id = s.file_id
+                LEFT JOIN files ef ON ef.id = e.file_id
+                WHERE (e.file_id IN ({df_ph}) OR (e.src_ref IS NOT NULL AND lower(e.src_ref) LIKE ?))
+                  AND e.confidence <= ?
+                ORDER BY e.confidence ASC, e.line_no ASC, e.id ASC
+                LIMIT ?
+                """,
+                (*doc_file_ids, doc_prefix + "%", max_conf, limit),
+            ).fetchall()
+        else:
+            edge_rows = []
     else:
         canon_doc = None
         all_gap_rows = conn.execute(
             """
             SELECT owner_ref, symbol_name, reason, file_id, line_no, raw_expr
             FROM gaps
-            ORDER BY reason, owner_ref, line_no
+            ORDER BY reason, owner_ref, line_no, id
             LIMIT ?
             """,
             (limit,),
         ).fetchall()
         edge_rows = conn.execute(
             """
-            SELECT src_ref, dst_ref, kind, confidence, rule_id, file_id, line_no, evidence_note
-            FROM edges
-            WHERE confidence <= ?
-            ORDER BY confidence ASC, id ASC
+            SELECT COALESCE(e.src_ref, sf.owner_ref || '.' || s.name, ef.owner_ref) AS resolved_src,
+                   e.dst_ref, e.kind, e.confidence, e.rule_id, e.file_id, e.line_no, e.evidence_note
+            FROM edges e
+            LEFT JOIN symbols s ON s.id = e.src_symbol_id
+            LEFT JOIN files sf ON sf.id = s.file_id
+            LEFT JOIN files ef ON ef.id = e.file_id
+            WHERE e.confidence <= ?
+            ORDER BY e.confidence ASC, e.id ASC
             LIMIT ?
             """,
             (max_conf, limit),
@@ -621,7 +645,7 @@ def query_gaps(
 
     low_conf_edges = [
         {
-            "src": r["src_ref"] or "",
+            "src": r["resolved_src"] or "",
             "dst": r["dst_ref"],
             "kind": r["kind"],
             "confidence": float(r["confidence"]),
@@ -653,14 +677,15 @@ def search_symbols(
     limit: int = 30,
 ) -> list[dict[str, Any]]:
     """Search indexed BSL symbols by substring in module/owner or procedure name."""
-    file_map = _fetch_file_map(conn)
     like = f"%{query.lower()}%"
     rows = conn.execute(
         """
-        SELECT owner_ref, name, sym_kind, is_export, directive, file_id, line_start, line_end, params
-        FROM symbols
-        WHERE lower(name) LIKE ? OR lower(owner_ref) LIKE ?
-        ORDER BY is_export DESC, owner_ref, line_start
+        SELECT f.owner_ref, f.path, s.name, s.sym_kind, s.is_export, s.directive,
+               s.line_start, s.line_end, s.params
+        FROM symbols s
+        JOIN files f ON f.id = s.file_id
+        WHERE lower(s.name) LIKE ? OR lower(f.owner_ref) LIKE ?
+        ORDER BY s.is_export DESC, f.owner_ref, s.line_start
         LIMIT ?
         """,
         (like, like, limit),
@@ -671,7 +696,7 @@ def search_symbols(
             "sym_kind": r["sym_kind"],
             "is_export": bool(r["is_export"]),
             "directive": r["directive"],
-            "location": _file_loc(file_map.get(int(r["file_id"])), int(r["line_start"])),
+            "location": _file_loc(r["path"], int(r["line_start"])),
             "line_end": int(r["line_end"]),
             "params": r["params"],
         }

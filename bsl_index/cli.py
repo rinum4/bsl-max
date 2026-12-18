@@ -45,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=max(1, min(8, (os.cpu_count() or 2))),
         help="Parallel worker count for BSL parsing",
     )
+    p_idx.add_argument("--vacuum", action="store_true", help="Run SQLite VACUUM after indexing to compact DB")
     p_idx.add_argument("--format", choices=("md", "json"), default="md", help="Output format")
 
     # trace-posting
@@ -53,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--doc", required=True, help="Document name (e.g. ЭтапПроизводства2_2)")
     p_tp.add_argument("--reg", default=None, help="Optional register name filter")
     p_tp.add_argument("--format", choices=("md", "json"), default="md", help="Output format")
+    p_tp.add_argument("--verbose", "--full", dest="verbose", action="store_true", help="Show full uncompressed detail")
 
     # lifecycle
     p_lc = sub.add_parser("lifecycle", help="Show document ObjectModule handlers, DefinedTypes, and EventSubscriptions")
@@ -65,6 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Group subscriptions by source_kind or event",
     )
     p_lc.add_argument("--format", choices=("md", "json"), default="md", help="Output format")
+    p_lc.add_argument("--verbose", "--full", dest="verbose", action="store_true", help="Show full uncompressed detail")
 
     # gaps
     p_gaps = sub.add_parser("gaps", help="List static analysis gaps and low-confidence edges")
@@ -72,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gaps.add_argument("--doc", default=None, help="Optional Document name filter")
     p_gaps.add_argument("--max-conf", type=float, default=0.8, help="Max edge confidence threshold (default 0.8)")
     p_gaps.add_argument("--format", choices=("md", "json"), default="md", help="Output format")
+    p_gaps.add_argument("--verbose", "--full", dest="verbose", action="store_true", help="Show full uncompressed detail")
 
     # mcp
     p_mcp = sub.add_parser("mcp", help="Run optional thin stdio MCP server over the SQLite index")
@@ -91,6 +95,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             db_path=args.db,
             rules_path=args.rules,
             workers=args.workers,
+            vacuum=args.vacuum,
         )
         payload = {
             "xml_scanned": stats.xml_scanned,
@@ -123,7 +128,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             data = trace_posting(conn, doc_name=args.doc, reg_name=args.reg)
         finally:
             conn.close()
-        print(format_json(data) if args.format == "json" else format_trace_posting_md(data))
+        print(format_json(data) if args.format == "json" else format_trace_posting_md(data, verbose=args.verbose))
         return 0
 
     if args.command == "lifecycle":
@@ -132,7 +137,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             data = doc_lifecycle(conn, doc_name=args.doc, group_subs_by=args.group_subs_by)
         finally:
             conn.close()
-        print(format_json(data) if args.format == "json" else format_lifecycle_md(data))
+        print(format_json(data) if args.format == "json" else format_lifecycle_md(data, verbose=args.verbose))
         return 0
 
     if args.command == "gaps":
@@ -141,7 +146,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             data = query_gaps(conn, doc_name=args.doc, max_conf=args.max_conf)
         finally:
             conn.close()
-        print(format_json(data) if args.format == "json" else format_gaps_md(data))
+        print(format_json(data) if args.format == "json" else format_gaps_md(data, verbose=args.verbose))
         return 0
 
     if args.command == "mcp":

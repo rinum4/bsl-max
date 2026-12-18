@@ -98,8 +98,17 @@ class ParsedCall:
     callee_method: Optional[str]
     target_arg: Optional[str]
     is_literal: bool
-    raw_expr: str
+    raw_expr: Optional[str]
     line_no: int
+
+
+@dataclass(slots=True)
+class BslPassResult:
+    any_changed: bool = False
+    changed_file_ids: set[int] = field(default_factory=set)
+    deleted_file_ids: set[int] = field(default_factory=set)
+    affected_owner_refs: set[str] = field(default_factory=set)
+    needs_full_dispatch: bool = False
 
 
 @dataclass(slots=True)

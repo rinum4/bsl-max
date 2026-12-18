@@ -32,7 +32,7 @@ py -3.13 -m venv .venv
    - `Documents/<Doc>.xml` → `Posting`, `RegisterRecordsWritingOnPost`, `RegisterRecords`, реквизиты и ТЧ;
    - `AccumulationRegisters/<Reg>.xml`, `InformationRegisters/<Reg>.xml` (плюс `AccountingRegisters`, `CalculationRegisters`) → `WriteMode`, наличие `ManagerModule.bsl` и `RecordSetModule.bsl`;
    - `DefinedTypes/<DT>.xml` → обратный индекс `defined_type_members`;
-   - `EventSubscriptions/<Sub>.xml` → `subscriptions` с классификацией `source_kind` (`direct` | `defined_type` | `base_type`) и транзитивным раскрытием `DefinedType`;
+   - `EventSubscriptions/<Sub>.xml` → `subscriptions` с классификацией `source_kind` (`direct` | `defined_type` | `base_object`) и транзитивным раскрытием `DefinedType`;
    - `CommonModules/<Mod>.xml` → справочник общих модулей.
 2. **Skeleton & Call Pass (`bsl_index/bsl_pass.py`, `bsl_index/bsl_parser.py`)**
    Инкрементальная параллельная (`--workers N`) обработка только изменившихся `.bsl` файлов (быстрая проверка `mtime + size_bytes`, затем `sha256`):
@@ -40,9 +40,9 @@ py -3.13 -m venv .venv
    - пропуск комментариев и содержимого многострочных запросов `|...`;
    - извлечение прямых/локальных вызовов, фабрик, обращений к `ДополнительныеСвойства` / `ДопПараметры` / `Движения[...]`, ключей запросов `ТекстыЗапроса.Добавить(...)` и регистраций механизмов.
 3. **Declarative Dispatch Pass (`bsl_index/dispatch_pass.py`)**
-   Применение правил из `rules.yaml`: построение `mechanism_map`, привязка `doc_mechanisms`, разрешение `factory_rules`, раскрытие `contracts` по документам, создание рёбер `subscription` и запись всех неразрешённых выражений в `gaps`.
+   Применение правил из `rules.yaml`: построение `mechanism_map`, привязка `doc_mechanisms`, разрешение `factory_rules`, раскрытие `contracts` по документам, создание рёбер `subscription` и запись всех неразрешённых выражений в `gaps`. При правке обычных `.bsl` модулей пересчитываются **только затронутые `file_id` / `owner_ref`**; полный пересчёт запускается только при изменении XML, `rules.yaml` или модулей карт механизмов (`УчетныеМеханизмыКонфигурации` / `*Локализация`).
 4. **Query-to-Register Pass (`bsl_index/query_register_pass.py`)**
-   Связывание ключей `Таблица<ИмяРегистра>` с `Движения[<ИмяРегистра>].Загрузить(...)`, `Записывать = Истина`, `ПроведениеДокументов.ОтразитьДвижения(...)` и хуками `RecordSetModule.ПередЗаписью` / `ПриЗаписи` (`kind='post_write_hook'`).
+   Связывание ключей `Таблица<ИмяРегистра>` с `Движения[<ИмяРегистра>].Загрузить(...)`, `Записывать = Истина`, `ПроведениеДокументов.ОтразитьДвижения(...)` и хуками `RecordSetModule.ПередЗаписью` / `ПриЗаписи` (`kind='post_write_hook'`). Также работает инкрементально по `file_id`.
 
 ---
 
@@ -93,12 +93,18 @@ py -3.13 -m venv .venv
   --src D:\projects\bsl\src `
   --db D:\projects\bsl-max\erp_index.sqlite `
   --rules D:\projects\bsl-max\rules.yaml `
-  --workers 8
+  --workers 8 `
+  --vacuum
 ```
 
 Результаты прогона на полной выгрузке 1С:ERP (`D:\projects\bsl\src`):
-- **Первичная индексация**: `7 704` XML-объектов метаданных + `25 040` `.bsl` модулей → `651 273` символов, `3 346 484` вызовов, `1 743 932` рёбер, `5 701` разрывов (`gaps`).
-- **Инкрементальный повторный запуск (без изменений)**: **14.7 сек** (`updated=0`, `skipped=32 744`).
+- **Первичная индексация + `VACUUM`**: **276.95 с**, размер БД **760.16 МБ** (`7 704` XML + `25 040` `.bsl` → `651 273` символов, `1 726 572` вызовов, `1 743 932` рёбер, `5 701` разрывов `gaps`).
+- **Инкрементальный повторный запуск (без изменений)**: **8.69 с** (`updated=0`, `skipped=32 744`).
+- **Инкрементальный запуск после правки 1 обычного `.bsl`**: **11.94 с** (`updated=1`, `skipped=25 039`).
+
+> [!NOTE]
+> По умолчанию `trace-posting`, `lifecycle` и `gaps` возвращают компактный Markdown-вывод (~10–14 КБ). Для полного детального дампа передавайте флаг `--verbose` (или `--full`), а для детерминированного машинного вывода — `--format json`.
+> Единый словарь `source_kind` для подписок: `direct` | `defined_type` | `base_object`.
 
 ### 2. Трассировка проведения документа по регистру
 
