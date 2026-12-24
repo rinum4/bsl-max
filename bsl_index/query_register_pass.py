@@ -98,7 +98,7 @@ def run_query_register_pass(
             return hit
         return ("AccumulationRegister", raw_reg)
 
-    # 1. Collect query_key producers, movement_access loaders/writers, reflect_call, movement_table_read
+    # 1. Collect query_key producers, movement mutators, read-only checks, reflect_call, movement_table_read
     for row in conn.execute(
         f"""
         SELECT c.file_id, c.src_symbol_id, f.owner_ref, s.name AS sym_name,
@@ -107,7 +107,7 @@ def run_query_register_pass(
         FROM calls c
         JOIN files f ON f.id = c.file_id
         LEFT JOIN symbols s ON s.id = c.src_symbol_id
-        WHERE c.call_kind IN ('query_key', 'movement_access', 'reflect_call', 'movement_table_read')
+        WHERE c.call_kind IN ('query_key', 'movement_access', 'movement_read_check', 'reflect_call', 'movement_table_read')
         {where_file}
         """,
         params,
@@ -164,6 +164,16 @@ def run_query_register_pass(
                 )
             )
 
+        elif call_kind == "movement_read_check":
+            # Read-only property/state checks (Количество(), Проверить(), Записывать without '=', Записывать = Ложь):
+            # record strictly as diagnostic 'read_only_check', NEVER emit a mutator query_to_register edge!
+            if is_literal and target_arg:
+                _reg_type, reg_canon = resolve_reg(target_arg)
+                table_key = f"{table_prefix}{reg_canon}"
+                note = f"read_only_check: Движения.{reg_canon}.{callee_meth}"
+                flow_rows.append((owner_ref, sid, table_key, reg_canon, "read_only_check", file_id, line_no, note))
+            continue
+
         elif call_kind == "movement_access":
             meth_low = callee_meth.lower()
             if not is_literal or not target_arg:
@@ -185,6 +195,20 @@ def run_query_register_pass(
                 gaps_batch.append((owner_ref, sym_name, "unresolved_receiver", file_id, line_no, raw_expr))
                 continue
 
+            # Defensive check on existing indexed rows: if Записывать had no '=' or '= Ложь', downgrade to read_only_check
+            if meth_low == "записывать":
+                low_raw = raw_expr.lower()
+                marker = f".{target_arg.lower()}.записывать"
+                pos = low_raw.find(marker)
+                if pos != -1:
+                    after_z = low_raw[pos + len(marker) :].lstrip()
+                    if not after_z.startswith("=") or after_z[1:].strip().startswith(("ложь", "false")):
+                        _rt, reg_canon = resolve_reg(target_arg)
+                        table_key = f"{table_prefix}{reg_canon}"
+                        note = f"read_only_check: Движения.{reg_canon}.{callee_meth}"
+                        flow_rows.append((owner_ref, sid, table_key, reg_canon, "read_only_check", file_id, line_no, note))
+                        continue
+
             reg_type, reg_canon = resolve_reg(target_arg)
             table_key = f"{table_prefix}{reg_canon}"
             if meth_low == "загрузить":
@@ -196,13 +220,21 @@ def run_query_register_pass(
                 flow_role = "set_write"
                 conf = 1.0 if f"движения.{reg_canon}".lower() in raw_expr.lower() else 0.75
                 note = f"Движения[{reg_canon}].{callee_meth}"
+            elif meth_low == "добавить":
+                flow_role = "mutate_add"
+                conf = 1.0 if f"движения.{reg_canon}".lower() in raw_expr.lower() else 0.75
+                note = f"Движения[{reg_canon}].Добавить"
+            elif meth_low == "очистить":
+                flow_role = "mutate_clear"
+                conf = 1.0 if f"движения.{reg_canon}".lower() in raw_expr.lower() else 0.75
+                note = f"Движения[{reg_canon}].Очистить"
             else:
                 flow_role = "movement_ref"
                 conf = 0.75
                 note = f"Движения[{reg_canon}]"
 
             flow_rows.append((owner_ref, sid, table_key, reg_canon, flow_role, file_id, line_no, note))
-            if flow_role in ("load_movement", "set_write"):
+            if flow_role in ("load_movement", "set_write", "mutate_add", "mutate_clear"):
                 edges_batch.append(
                     (
                         sid,

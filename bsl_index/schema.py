@@ -194,6 +194,7 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id) WHERE src_symbol_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file_id) WHERE file_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_edges_src_ref ON edges(src_ref) WHERE src_ref IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edges_dst_ref ON edges(dst_ref);
 CREATE INDEX IF NOT EXISTS idx_edges_special_kind ON edges(kind) WHERE kind != 'direct_call';
 CREATE INDEX IF NOT EXISTS idx_edges_low_conf ON edges(confidence) WHERE confidence < 1.0;
 

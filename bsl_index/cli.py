@@ -17,9 +17,11 @@ from bsl_index.indexer import run_index
 from bsl_index.queries import doc_lifecycle, query_gaps, trace_posting
 from bsl_index.schema import connect_db
 
+SUBS_SCOPES = ("none", "direct", "defined_type", "base_object", "recordset", "all")
+
 
 def _ensure_utf8_stdout() -> None:
-    """Ensure Cyrillic output prints cleanly on Windows consoles."""
+    """Ensure Cyrillic output prints cleanly on Windows consoles (never call for MCP stdio)."""
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -49,12 +51,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--format", choices=("md", "json"), default="md", help="Output format")
 
     # trace-posting
-    p_tp = sub.add_parser("trace-posting", help="Trace document posting chain, mechanisms, query flows, and hooks")
+    p_tp = sub.add_parser("trace-posting", help="Trace document posting chain, mechanisms, query flows, XML diff, and hooks")
     p_tp.add_argument("--db", required=True, help="Path to SQLite index database")
     p_tp.add_argument("--doc", required=True, help="Document name (e.g. ЭтапПроизводства2_2)")
     p_tp.add_argument("--reg", default=None, help="Optional register name filter")
     p_tp.add_argument("--format", choices=("md", "json"), default="md", help="Output format")
-    p_tp.add_argument("--verbose", "--full", dest="verbose", action="store_true", help="Show full uncompressed detail")
+    p_tp.add_argument(
+        "--include-subs-scope",
+        choices=SUBS_SCOPES,
+        default="none",
+        help="Include EventSubscriptions slice (default: none)",
+    )
+    p_tp.add_argument(
+        "--xml-diff",
+        dest="xml_diff",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include XML RegisterRecords vs static graph diff block (default: True)",
+    )
+    p_tp.add_argument(
+        "--evidence-refs-only",
+        action="store_true",
+        help="Return ultra-compact file:line references without long lists",
+    )
+    p_tp.add_argument(
+        "--verbose",
+        "--full",
+        dest="verbose",
+        action="store_true",
+        help="[DEPRECATED: prefer targeted flags] Show full uncompressed detail",
+    )
 
     # lifecycle
     p_lc = sub.add_parser("lifecycle", help="Show document ObjectModule handlers, DefinedTypes, and EventSubscriptions")
@@ -66,28 +92,103 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Group subscriptions by source_kind or event",
     )
+    p_lc.add_argument(
+        "--include-subs-scope",
+        choices=SUBS_SCOPES,
+        default="all",
+        help="Filter subscriptions slice (default: all)",
+    )
+    p_lc.add_argument(
+        "--xml-diff",
+        dest="xml_diff",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include XML RegisterRecords vs static graph diff block (default: False)",
+    )
+    p_lc.add_argument(
+        "--evidence-refs-only",
+        action="store_true",
+        help="Return ultra-compact file:line references without long lists",
+    )
     p_lc.add_argument("--format", choices=("md", "json"), default="md", help="Output format")
-    p_lc.add_argument("--verbose", "--full", dest="verbose", action="store_true", help="Show full uncompressed detail")
+    p_lc.add_argument(
+        "--verbose",
+        "--full",
+        dest="verbose",
+        action="store_true",
+        help="[DEPRECATED: prefer targeted flags] Show full uncompressed detail",
+    )
 
     # gaps
     p_gaps = sub.add_parser("gaps", help="List static analysis gaps and low-confidence edges")
     p_gaps.add_argument("--db", required=True, help="Path to SQLite index database")
     p_gaps.add_argument("--doc", default=None, help="Optional Document name filter")
     p_gaps.add_argument("--max-conf", type=float, default=0.8, help="Max edge confidence threshold (default 0.8)")
+    p_gaps.add_argument(
+        "--evidence-refs-only",
+        action="store_true",
+        help="Return ultra-compact file:line references without long expressions",
+    )
     p_gaps.add_argument("--format", choices=("md", "json"), default="md", help="Output format")
-    p_gaps.add_argument("--verbose", "--full", dest="verbose", action="store_true", help="Show full uncompressed detail")
+    p_gaps.add_argument(
+        "--verbose",
+        "--full",
+        dest="verbose",
+        action="store_true",
+        help="[DEPRECATED: prefer targeted flags] Show full uncompressed detail",
+    )
 
     # mcp
-    p_mcp = sub.add_parser("mcp", help="Run optional thin stdio MCP server over the SQLite index")
-    p_mcp.add_argument("--db", required=True, help="Path to SQLite index database")
+    p_mcp = sub.add_parser("mcp", help="Run optional thin MCP server (stdio + HTTP fallback + healthcheck)")
+    p_mcp.add_argument(
+        "--db",
+        default=os.environ.get("BSL_INDEX_DB"),
+        help="Path to SQLite index database (or set BSL_INDEX_DB)",
+    )
+    p_mcp.add_argument(
+        "--source-root",
+        default=os.environ.get("BSL_SOURCE_ROOT"),
+        help="Trusted authorized 1C source root directory (or set BSL_SOURCE_ROOT)",
+    )
+    p_mcp.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http", "sse"),
+        default=os.environ.get("BSL_INDEX_MCP_TRANSPORT", "stdio"),
+        help="MCP transport (default: stdio; fallback: streamable-http)",
+    )
+    p_mcp.add_argument(
+        "--host",
+        default=os.environ.get("BSL_INDEX_MCP_HOST", "127.0.0.1"),
+        help="Bind host for HTTP fallback transport (default: 127.0.0.1)",
+    )
+    p_mcp.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("BSL_INDEX_MCP_PORT", "8765")),
+        help="Bind port for HTTP fallback transport (default: 8765)",
+    )
+    p_mcp.add_argument(
+        "--stdio-mode",
+        choices=("auto", "sdk", "direct"),
+        default=os.environ.get("BSL_INDEX_MCP_STDIO_MODE", "auto"),
+        help="Windows stdio mode: auto (fallback to direct on WinError 5), sdk, or direct",
+    )
+    p_mcp.add_argument(
+        "--healthcheck",
+        action="store_true",
+        help="Check DB, MCP SDK, and stdio descriptors, print JSON report, and exit",
+    )
 
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    _ensure_utf8_stdout()
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    # Never touch stdout text wrapping when running MCP stdio JSON-RPC framing!
+    if args.command != "mcp" or args.healthcheck:
+        _ensure_utf8_stdout()
 
     if args.command == "index":
         stats = run_index(
@@ -125,19 +226,51 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.command == "trace-posting":
         conn = connect_db(args.db, readonly=True)
         try:
-            data = trace_posting(conn, doc_name=args.doc, reg_name=args.reg)
+            data = trace_posting(
+                conn,
+                doc_name=args.doc,
+                reg_name=args.reg,
+                include_subs_scope=args.include_subs_scope,
+                include_xml_diff=args.xml_diff,
+            )
         finally:
             conn.close()
-        print(format_json(data) if args.format == "json" else format_trace_posting_md(data, verbose=args.verbose))
+        if args.format == "json":
+            print(format_json(data))
+        else:
+            print(
+                format_trace_posting_md(
+                    data,
+                    verbose=args.verbose,
+                    xml_diff=args.xml_diff,
+                    evidence_refs_only=args.evidence_refs_only,
+                )
+            )
         return 0
 
     if args.command == "lifecycle":
         conn = connect_db(args.db, readonly=True)
         try:
-            data = doc_lifecycle(conn, doc_name=args.doc, group_subs_by=args.group_subs_by)
+            data = doc_lifecycle(
+                conn,
+                doc_name=args.doc,
+                group_subs_by=args.group_subs_by,
+                include_subs_scope=args.include_subs_scope,
+                include_xml_diff=args.xml_diff,
+            )
         finally:
             conn.close()
-        print(format_json(data) if args.format == "json" else format_lifecycle_md(data, verbose=args.verbose))
+        if args.format == "json":
+            print(format_json(data))
+        else:
+            print(
+                format_lifecycle_md(
+                    data,
+                    verbose=args.verbose,
+                    xml_diff=args.xml_diff,
+                    evidence_refs_only=args.evidence_refs_only,
+                )
+            )
         return 0
 
     if args.command == "gaps":
@@ -146,13 +279,30 @@ def main(argv: Optional[list[str]] = None) -> int:
             data = query_gaps(conn, doc_name=args.doc, max_conf=args.max_conf)
         finally:
             conn.close()
-        print(format_json(data) if args.format == "json" else format_gaps_md(data, verbose=args.verbose))
+        if args.format == "json":
+            print(format_json(data))
+        else:
+            print(format_gaps_md(data, verbose=args.verbose, evidence_refs_only=args.evidence_refs_only))
         return 0
 
     if args.command == "mcp":
-        from bsl_index.mcp_server import run_mcp_stdio
+        if not args.db:
+            parser.error("mcp requires --db (or BSL_INDEX_DB env var)")
+        from bsl_index.mcp_server import mcp_healthcheck, run_mcp_server
 
-        run_mcp_stdio(args.db)
+        if args.healthcheck:
+            report = mcp_healthcheck(args.db)
+            print(format_json(report))
+            return 0 if report.get("ok") else 1
+
+        run_mcp_server(
+            args.db,
+            transport=args.transport,
+            host=args.host,
+            port=args.port,
+            stdio_mode=args.stdio_mode,
+            source_root=args.source_root,
+        )
         return 0
 
     parser.error(f"Unknown command: {args.command}")

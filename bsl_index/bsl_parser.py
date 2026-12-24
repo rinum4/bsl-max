@@ -56,11 +56,14 @@ RE_BRACKET_INDEX = re.compile(
     re.IGNORECASE,
 )
 
-# Direct movement dot access: Движения.RegName.Загрузить( / Движения.RegName.Записывать = Истина
+# Direct movement dot access: mutators vs read-only state/property checks
 RE_MOVEMENT_DOT = re.compile(
-    rf"\bДвижения\.({_ID})\.(Загрузить|Записывать|Записать)\b",
+    rf"\bДвижения\.({_ID})\.(Загрузить|Добавить|Записать|Очистить|Записывать|Количество|Проверить|Прочитать)\b",
     re.IGNORECASE,
 )
+
+_MOVEMENT_READ_ONLY_METHODS = frozenset({"количество", "проверить", "прочитать"})
+_MOVEMENT_MUTATOR_METHODS = frozenset({"загрузить", "добавить", "записать", "очистить"})
 
 # Property bag access: ДополнительныеСвойства / ДопПараметры
 RE_PROP_BAG = re.compile(
@@ -682,22 +685,29 @@ def parse_bsl_text(
                 )
             )
 
-        # 2. Movement dot accesses: Движения.<Reg>.Загрузить / Записывать = Истина / Записать
+        # 2. Movement dot accesses: separate mutators from read-only checks (Количество(), Записывать without '=')
         for m_mv in RE_MOVEMENT_DOT.finditer(stmt):
             reg_name = m_mv.group(1)
             action = m_mv.group(2)
             action_low = action.lower()
-            if action_low == "записывать":
-                # Only treat as write activation if assigned Истина/True (or variable)
+            call_kind_mv = "movement_access"
+
+            if action_low in _MOVEMENT_READ_ONLY_METHODS:
+                call_kind_mv = "movement_read_check"
+            elif action_low == "записывать":
                 after = stmt[m_mv.end() :].lstrip()
                 if after.startswith("="):
                     rhs_val = after[1:].strip().lower()
                     if rhs_val.startswith("ложь") or rhs_val.startswith("false"):
-                        continue
+                        call_kind_mv = "movement_read_check"
+                else:
+                    # Reading boolean property Движения.<Reg>.Записывать inside Если/ИначеЕсли condition
+                    call_kind_mv = "movement_read_check"
+
             result.calls.append(
                 ParsedCall(
                     symbol_index=sym_idx,
-                    call_kind="movement_access",
+                    call_kind=call_kind_mv,
                     callee_module="Движения",
                     callee_method=action,
                     target_arg=reg_name,
@@ -716,10 +726,23 @@ def parse_bsl_text(
             resolved_idx = _eval_string_expr(idx_expr, local_strings)
 
             if coll_low == "движения":
+                cm_low = (chained_member or "").lower()
+                br_kind = "movement_access"
+                if cm_low in _MOVEMENT_READ_ONLY_METHODS:
+                    br_kind = "movement_read_check"
+                elif cm_low == "записывать":
+                    after = stmt[m_br.end() :].lstrip()
+                    if after.startswith("="):
+                        rhs_val = after[1:].strip().lower()
+                        if rhs_val.startswith("ложь") or rhs_val.startswith("false"):
+                            br_kind = "movement_read_check"
+                    else:
+                        br_kind = "movement_read_check"
+
                 result.calls.append(
                     ParsedCall(
                         symbol_index=sym_idx,
-                        call_kind="movement_access",
+                        call_kind=br_kind,
                         callee_module="Движения",
                         callee_method=chained_member or "Index",
                         target_arg=resolved_idx if resolved_idx is not None else idx_expr,

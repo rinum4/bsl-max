@@ -522,7 +522,9 @@ def run_dispatch_pass(conn: sqlite3.Connection, rules: RulesConfig) -> None:
     conn.execute("DELETE FROM mechanism_map")
     conn.execute("DELETE FROM doc_mechanisms")
     conn.execute("DELETE FROM mechanism_registers")
-    conn.execute("DELETE FROM edges")
+    conn.execute(
+        "DELETE FROM edges WHERE kind NOT IN ('type_reference', 'contains_form', 'contains_command', 'subsystem_contains', 'handler_reference')"
+    )
     conn.execute("DELETE FROM gaps")
 
     known_common_modules = _load_known_common_modules(conn)
@@ -737,7 +739,7 @@ def run_dispatch_pass_incremental(
         conn.execute(f"DELETE FROM doc_mechanisms WHERE file_id IN ({ph})", params)
         conn.execute(f"DELETE FROM mechanism_registers WHERE file_id IN ({ph})", params)
         conn.execute(
-            f"DELETE FROM edges WHERE file_id IN ({ph}) AND kind NOT IN ('subscription', 'query_to_register', 'post_write_hook')",
+            f"DELETE FROM edges WHERE file_id IN ({ph}) AND kind NOT IN ('subscription', 'query_to_register', 'post_write_hook', 'type_reference', 'contains_form', 'contains_command', 'subsystem_contains', 'handler_reference')",
             params,
         )
         conn.execute(f"DELETE FROM gaps WHERE file_id IN ({ph}) AND reason != 'missing_query_key'", params)

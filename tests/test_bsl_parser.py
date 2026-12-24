@@ -74,3 +74,39 @@ def test_parse_local_string_concat_and_factory_var():
     assert dyn[0].is_literal is False
     assert dyn[0].callee_module == "Документы"
     assert dyn[0].target_arg == "ДинамическоеИмя"
+
+
+def test_parse_movement_mutators_vs_read_only_checks():
+    code = """
+Процедура ОтразитьДвижения(ТаблицыДляДвижений, Движения, Отказ) Экспорт
+    Движения.ПартииПроизводственныхЗатрат.Записывать = Истина;
+    Движения.ПартииПроизводственныхЗатрат.Загрузить(ТаблицыДляДвижений["ТаблицаПартииПроизводственныхЗатрат"]);
+    Если Движения.Найти("МатериалыИРаботыВПроизводстве") <> Неопределено
+        И Движения.МатериалыИРаботыВПроизводстве.Количество() = 0
+        И Движения.МатериалыИРаботыВПроизводстве.Записывать Тогда
+        Движения.ПартииПроизводственныхЗатрат.Записывать = Ложь;
+    КонецЕсли;
+    Движения.СебестоимостьТоваров.Очистить();
+    Движения.СебестоимостьТоваров.Добавить();
+    Движения.СебестоимостьТоваров.Проверить();
+КонецПроцедуры
+"""
+    parsed = parse_bsl_text(code, "CommonModules/ПартионныйУчетСервер/Ext/Module.bsl")
+    mutators = [c for c in parsed.calls if c.call_kind == "movement_access"]
+    ro_checks = [c for c in parsed.calls if c.call_kind == "movement_read_check"]
+
+    # Mutators: Записывать = Истина, Загрузить, Очистить, Добавить
+    mut_pairs = {(c.target_arg, c.callee_method) for c in mutators}
+    assert ("ПартииПроизводственныхЗатрат", "Записывать") in mut_pairs
+    assert ("ПартииПроизводственныхЗатрат", "Загрузить") in mut_pairs
+    assert ("СебестоимостьТоваров", "Очистить") in mut_pairs
+    assert ("СебестоимостьТоваров", "Добавить") in mut_pairs
+
+    # Read-only checks MUST NOT appear in movement_access mutators
+    assert not any(c.target_arg == "МатериалыИРаботыВПроизводстве" for c in mutators)
+    ro_pairs = {(c.target_arg, c.callee_method) for c in ro_checks}
+    assert ("МатериалыИРаботыВПроизводстве", "Количество") in ro_pairs
+    assert ("МатериалыИРаботыВПроизводстве", "Записывать") in ro_pairs
+    assert ("ПартииПроизводственныхЗатрат", "Записывать") in ro_pairs  # Записывать = Ложь
+    assert ("СебестоимостьТоваров", "Проверить") in ro_pairs
+

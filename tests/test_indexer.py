@@ -296,8 +296,151 @@ def test_cli_commands_and_compact_output(indexed_db: Path, capsys: pytest.Captur
 
 
 def test_optional_mcp_server_initialization(indexed_db: Path):
-    """Thin stdio MCP server initializes cleanly when mcp package is installed."""
-    from bsl_index.mcp_server import create_mcp_server
+    """Thin stdio MCP server initializes cleanly and passes healthcheck + real stdio handshake."""
+    import subprocess
+    import sys
+
+    from bsl_index.mcp_server import create_mcp_server, mcp_healthcheck
 
     server = create_mcp_server(indexed_db)
     assert server is not None
+
+    hc = mcp_healthcheck(indexed_db)
+    assert hc["ok"] is True
+    assert hc["db_ok"] is True
+    assert hc["mcp_sdk_ok"] is True
+
+    # Real subprocess stdio JSON-RPC initialize + tools/list + tools/call smoke test
+    for mode in ("auto", "direct"):
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "bsl_index", "mcp", "--db", str(indexed_db), "--stdio-mode", mode],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        reqs = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "0.1"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "bsl_trace_posting",
+                    "arguments": {
+                        "doc": "ЭтапПроизводства2_2",
+                        "reg": "МатериалыИРаботыВПроизводстве",
+                        "xml_diff": True,
+                        "evidence_refs_only": True,
+                    },
+                },
+            },
+        ]
+        def _send(msg: dict) -> None:
+            proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+
+        def _recv() -> dict:
+            line = proc.stdout.readline()
+            assert line, f"EOF on stdout (mode={mode})"
+            return json.loads(line.decode("utf-8"))
+
+        _send(reqs[0])
+        resp1 = _recv()
+        assert resp1["id"] == 1 and "result" in resp1
+
+        _send(reqs[1])
+        _send(reqs[2])
+        resp2 = _recv()
+        assert resp2["id"] == 2
+        tool_names = {t["name"] for t in resp2["result"]["tools"]}
+        assert {"bsl_trace_posting", "bsl_lifecycle", "bsl_gaps"} <= tool_names
+
+        _send(reqs[3])
+        resp3 = _recv()
+        assert resp3["id"] == 3
+        call_text = resp3["result"]["content"][0]["text"]
+        assert "МатериалыИРаботыВПроизводстве" in call_text
+        assert ".." not in call_text
+
+        proc.stdin.close()
+        _out, err = proc.communicate(timeout=15)
+        assert proc.returncode == 0, f"mode={mode} stderr={err.decode('utf-8', errors='replace')}"
+
+
+def test_xml_diff_and_path_normalization(tmp_path: Path):
+    """XML RegisterRecords vs graph diff detects missing/extra registers and normalizes '..' paths."""
+    from bsl_index.utils import normalize_display_path
+
+    assert normalize_display_path(r"Documents\Telebot1CTZ\..\ЭтапПроизводства2_2\Ext\ObjectModule.bsl") == (
+        "Documents/ЭтапПроизводства2_2/Ext/ObjectModule.bsl"
+    )
+
+    src_copy = tmp_path / "src"
+    shutil.copytree(FIXTURES_ERP_MINI, src_copy)
+    # Add a read-only check on МатериалыИРаботыВПроизводстве inside ПартионныйУчетСервер
+    part_bsl = src_copy / "CommonModules" / "ПартионныйУчетСервер" / "Ext" / "Module.bsl"
+    part_bsl.write_text(
+        part_bsl.read_text(encoding="utf-8")
+        + "\nПроцедура ПроверкаСостояния(Движения)\n"
+        + "    Если Движения.МатериалыИРаботыВПроизводстве.Количество() = 0 И Движения.МатериалыИРаботыВПроизводстве.Записывать Тогда\n"
+        + "        Возврат;\n"
+        + "    КонецЕсли;\n"
+        + "КонецПроцедуры\n",
+        encoding="utf-8",
+    )
+    # Add a query key for an extra register NOT in XML RegisterRecords
+    mgr_bsl = src_copy / "Documents" / "ЭтапПроизводства2_2" / "Ext" / "ManagerModule.bsl"
+    mgr_bsl.write_text(
+        mgr_bsl.read_text(encoding="utf-8")
+        + "\nПроцедура ТекстЗапросаРеестр(ТекстыЗапроса)\n"
+        + '    ТекстыЗапроса.Добавить("ВЫБРАТЬ 1", "ТаблицаРеестрДокументов");\n'
+        + "КонецПроцедуры\n",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "diff.sqlite"
+    run_index(src_copy, db_path, workers=1)
+
+    conn = connect_db(db_path, readonly=True)
+    try:
+        # 1. Read-only check in ПартионныйУчетСервер MUST NOT create a movement_load edge for МатериалыИРаботыВПроизводстве
+        tp_mat = trace_posting(conn, doc_name="ЭтапПроизводства2_2", reg_name="МатериалыИРаботыВПроизводстве")
+        assert not any(
+            c["stage"] == "movement_load" and "ПартионныйУчетСервер" in c["src"] for c in tp_mat["chain"]
+        )
+        assert not any(
+            c["stage"] == "mechanism_bind" and "ПартионныйУчетСервер" in c["dst"] for c in tp_mat["chain"]
+        )
+        assert any(
+            rc["kind"] == "read_only_check" and "ПартионныйУчетСервер" in rc["src"]
+            for rc in tp_mat["diagnostics"]["read_only_checks"]
+        )
+
+        # 2. XML diff detects ЗаданияКРасчетуСебестоимости (in XML, no direct edge) and РеестрДокументов (outside XML)
+        tp_all = trace_posting(conn, doc_name="ЭтапПроизводства2_2", include_xml_diff=True)
+        xd = tp_all["xml_diff"]
+        assert xd is not None
+        assert xd["xml_total"] == 3
+        no_dir_regs = {
+            item["register"]
+            for bucket in xd["in_xml_no_direct"].values()
+            for item in bucket
+        }
+        assert "InformationRegister.ЗаданияКРасчетуСебестоимости" in no_dir_regs
+        outside_regs = {item["register"] for item in xd["in_graph_outside_xml"]}
+        assert any("РеестрДокументов" in r for r in outside_regs)
+    finally:
+        conn.close()
+

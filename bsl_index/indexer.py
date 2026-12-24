@@ -10,6 +10,7 @@ from typing import Optional
 
 from bsl_index.bsl_pass import run_bsl_pass
 from bsl_index.dispatch_pass import run_dispatch_pass, run_dispatch_pass_incremental
+from bsl_index.identity import persist_identity_metadata
 from bsl_index.metadata_pass import run_metadata_pass
 from bsl_index.models import IndexStats, RulesConfig
 from bsl_index.query_register_pass import run_query_register_pass
@@ -29,6 +30,7 @@ def run_index(
     rules_path: Optional[str | Path] = None,
     workers: int = 1,
     vacuum: bool = False,
+    source_revision: Optional[str] = None,
 ) -> IndexStats:
     """Run incremental 4-pass 1C configuration indexing into SQLite."""
     t0 = time.perf_counter()
@@ -86,6 +88,7 @@ def run_index(
                 "INSERT OR REPLACE INTO meta_info(key, value) VALUES('last_indexed_at', ?)",
                 (utc_now_iso(),),
             )
+            persist_identity_metadata(conn, src_root, rules_hash=rules_hash, source_revision=source_revision)
             conn.commit()
 
         if vacuum:

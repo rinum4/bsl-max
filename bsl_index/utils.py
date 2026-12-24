@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import posixpath
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -34,6 +35,24 @@ DIR_TO_META_TYPE: dict[str, str] = {
     "CommonForms": "CommonForm",
     "CommonCommands": "CommonCommand",
     "Subsystems": "Subsystem",
+    "CommandGroups": "CommandGroup",
+    "CommonAttributes": "CommonAttribute",
+    "CommonPictures": "CommonPicture",
+    "CommonTemplates": "CommonTemplate",
+    "DocumentJournals": "DocumentJournal",
+    "DocumentNumerators": "DocumentNumerator",
+    "FilterCriteria": "FilterCriterion",
+    "FunctionalOptions": "FunctionalOption",
+    "FunctionalOptionsParameters": "FunctionalOptionsParameter",
+    "IntegrationServices": "IntegrationService",
+    "Languages": "Language",
+    "Roles": "Role",
+    "SessionParameters": "SessionParameter",
+    "SettingsStorages": "SettingsStorage",
+    "StyleItems": "StyleItem",
+    "Styles": "Style",
+    "WSReferences": "WSReference",
+    "XDTOPackages": "XDTOPackage",
 }
 
 # Russian 1C collection names -> canonical English metadata type.
@@ -96,13 +115,27 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def normalize_display_path(path_str: str) -> str:
+    """Normalize a relative or absolute path to clean POSIX form without '..' or '.' segments."""
+    if not path_str:
+        return ""
+    s = path_str.replace("\\", "/")
+    norm = posixpath.normpath(s)
+    if norm == ".":
+        return ""
+    # Strip any leading './'
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
 def normalize_rel_path(path: Path, root: Path) -> str:
-    """Return a POSIX-style relative path with forward slashes."""
+    """Return a clean POSIX-style relative path with forward slashes and no '..' segments."""
     try:
-        rel = path.relative_to(root)
+        rel = path.resolve().relative_to(root.resolve())
+        return normalize_display_path(rel.as_posix())
     except ValueError:
-        rel = path
-    return rel.as_posix()
+        return normalize_display_path(path.resolve().as_posix())
 
 
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -151,6 +184,12 @@ def infer_bsl_owner(rel_path: str) -> tuple[str, str, str]:
 
     if meta_type == "CommonModule":
         return (f"CommonModule.{obj_name}", obj_name, "CommonModule")
+
+    if meta_type == "CommonForm":
+        return (f"CommonForm.{obj_name}", obj_name, "FormModule")
+
+    if meta_type == "CommonCommand":
+        return (f"CommonCommand.{obj_name}", obj_name, "CommandModule")
 
     # Form module: <MetaDir>/<Obj>/Forms/<FormName>/Ext/Form/Module.bsl
     if len(parts) >= 4 and parts[2] == "Forms":

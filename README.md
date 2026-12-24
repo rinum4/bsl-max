@@ -42,7 +42,7 @@ py -3.13 -m venv .venv
 3. **Declarative Dispatch Pass (`bsl_index/dispatch_pass.py`)**
    Применение правил из `rules.yaml`: построение `mechanism_map`, привязка `doc_mechanisms`, разрешение `factory_rules`, раскрытие `contracts` по документам, создание рёбер `subscription` и запись всех неразрешённых выражений в `gaps`. При правке обычных `.bsl` модулей пересчитываются **только затронутые `file_id` / `owner_ref`**; полный пересчёт запускается только при изменении XML, `rules.yaml` или модулей карт механизмов (`УчетныеМеханизмыКонфигурации` / `*Локализация`).
 4. **Query-to-Register Pass (`bsl_index/query_register_pass.py`)**
-   Связывание ключей `Таблица<ИмяРегистра>` с `Движения[<ИмяРегистра>].Загрузить(...)`, `Записывать = Истина`, `ПроведениеДокументов.ОтразитьДвижения(...)` и хуками `RecordSetModule.ПередЗаписью` / `ПриЗаписи` (`kind='post_write_hook'`). Также работает инкрементально по `file_id`.
+   Связывание ключей `Таблица<ИмяРегистра>` с мутаторами набора (`Движения[<ИмяРегистра>].Загрузить(...)`, `Добавить`, `Записать`, `Очистить`, `Записывать = Истина`), `ПроведениеДокументов.ОтразитьДвижения(...)` и хуками `RecordSetModule.ПередЗаписью` / `ПриЗаписи` (`kind='post_write_hook'`). Чтение свойств/состояния (`Количество()`, `Проверить()`, `Записывать` без присваивания, `Записывать = Ложь`) отделено в диагностику `read_only_check` и не создаёт ложных рёбер загрузки. Также работает инкрементально по `file_id`.
 
 ---
 
@@ -103,7 +103,12 @@ py -3.13 -m venv .venv
 - **Инкрементальный запуск после правки 1 обычного `.bsl`**: **11.94 с** (`updated=1`, `skipped=25 039`).
 
 > [!NOTE]
-> По умолчанию `trace-posting`, `lifecycle` и `gaps` возвращают компактный Markdown-вывод (~10–14 КБ). Для полного детального дампа передавайте флаг `--verbose` (или `--full`), а для детерминированного машинного вывода — `--format json`.
+> По умолчанию `trace-posting`, `lifecycle` и `gaps` возвращают компактный Markdown-вывод (целевой бюджет `<= 15–20 КБ`) с нормализованными POSIX-путями без `..`.
+> Вместо устаревшего монолитного `--verbose` / `verbose=True` используйте точечные флаги:
+> - `--include-subs-scope {none,direct,defined_type,base_object,recordset,all}` — срез подписок (включая подписки на `RecordSet` регистров документа);
+> - `--xml-diff` / `--no-xml-diff` — блок сверки `XML RegisterRecords` vs статический граф (включён по умолчанию в `trace-posting`);
+> - `--evidence-refs-only` — сверхкомпактный вывод ссылок `file:line` без длинных списков;
+> - `--format json` — детерминированный машинный JSON.
 > Единый словарь `source_kind` для подписок: `direct` | `defined_type` | `base_object`.
 
 ### 2. Трассировка проведения документа по регистру
@@ -151,18 +156,44 @@ py -3.13 -m venv .venv
 
 ---
 
-## Опциональный stdio MCP-адаптер
+## Опциональный MCP-адаптер (Windows-hardened stdio + HTTP fallback)
 
-Запуск тонкого MCP-сервера поверх готовой SQLite БД:
+### Healthcheck перед запуском
+
+```powershell
+.\.venv\Scripts\bsl-index.exe mcp --db D:\projects\bsl-max\erp_index.sqlite --healthcheck
+```
+
+### Запуск через stdio (по умолчанию)
 
 ```powershell
 .\.venv\Scripts\bsl-index.exe mcp --db D:\projects\bsl-max\erp_index.sqlite
 ```
 
-Доступные MCP-инструменты:
-- `bsl_trace_posting(doc, reg=None, fmt="md")`
-- `bsl_lifecycle(doc, group_subs_by="source_kind", fmt="md")`
-- `bsl_gaps(doc=None, max_conf=0.8, fmt="md")`
+Для сред Windows с жёсткими ограничениями прав на `os.dup2` / `SetStdHandle` / `ProactorEventLoop` (профилактика `WinError 5`):
+- CLI не вызывает `sys.stdout.reconfigure()` для подкоманды `mcp` и переводит fd `0`/`1` в `O_BINARY`;
+- в режиме `--stdio-mode auto` (по умолчанию) при `PermissionError` автоматически включается fallback на `--stdio-mode direct` (`WindowsSelectorEventLoopPolicy` + прямое чтение `sys.stdin.buffer` / `sys.stdout.buffer` без дублирования дескрипторов);
+- принудительно включить direct-режим можно флагом `--stdio-mode direct` или переменной окружения `BSL_INDEX_MCP_STDIO_MODE=direct`.
+
+### Fallback-транспорт (`streamable-http` / `sse`)
+
+Если `stdio`-пайпы заблокированы политикой хоста/песочницы, используйте локальный HTTP-транспорт на loopback:
+
+```powershell
+.\.venv\Scripts\bsl-index.exe mcp `
+  --db D:\projects\bsl-max\erp_index.sqlite `
+  --transport streamable-http `
+  --host 127.0.0.1 `
+  --port 8765
+```
+
+Переменные окружения: `BSL_INDEX_DB`, `BSL_INDEX_MCP_TRANSPORT`, `BSL_INDEX_MCP_HOST`, `BSL_INDEX_MCP_PORT`, `BSL_INDEX_MCP_STDIO_MODE`.
+
+### Доступные MCP-инструменты
+
+- `bsl_trace_posting(doc, reg=None, fmt="md", include_subs_scope="none", xml_diff=True, evidence_refs_only=False, verbose=False)`
+- `bsl_lifecycle(doc, group_subs_by="source_kind", include_subs_scope="all", xml_diff=False, evidence_refs_only=False, fmt="md", verbose=False)`
+- `bsl_gaps(doc=None, max_conf=0.8, evidence_refs_only=False, fmt="md", verbose=False)`
 - `bsl_search_symbols(query, limit=30)`
 - `bsl_index_stats()`
 
@@ -172,7 +203,7 @@ py -3.13 -m venv .venv
   "mcpServers": {
     "bsl-index": {
       "command": "D:\\projects\\bsl-max\\.venv\\Scripts\\bsl-index.exe",
-      "args": ["mcp", "--db", "D:\\projects\\bsl-max\\erp_index.sqlite"]
+      "args": ["mcp", "--db", "D:\\projects\\bsl-max\\erp_index.sqlite", "--stdio-mode", "auto"]
     }
   }
 }
